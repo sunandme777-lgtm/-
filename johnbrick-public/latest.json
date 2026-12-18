@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "fingerprint": "5d906f8265878ebf0bf5434d7e3de53b04b203d05ca7d16f94f6f9c35abfc854",
-  "manifest_url": "https://github.com/sunandme777-lgtm/-/releases/download/johnbrick-current/manifest-5d906f8265878ebf0bf5434d.json",
-  "manifest_sha256": "4cb2e2b19fb61986d75026c886eefdc4b9743b1aa6ffd067fe9f4370473309b0",
-  "manifest_size": 86194,
-  "price_last_date": "2026-12-15",
-  "price_rows": 12323925
+  "fingerprint": "f66f2c431e4a77b5e0a4cf7edfdc1d6a844237cf92353184421ca51b20f50e1c",
+  "manifest_url": "https://github.com/sunandme777-lgtm/-/releases/download/johnbrick-current/manifest-f66f2c431e4a77b5e0a4cf7e.json",
+  "manifest_sha256": "3d4ed260f9a2945d64236db69160786db52b454860411cfa1b612585cd2b58e0",
+  "manifest_size": 86195,
+  "price_last_date": "2026-12-16",
+  "price_rows": 12324710
 }
