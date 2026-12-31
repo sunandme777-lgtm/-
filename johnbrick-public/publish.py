@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish only public Johnbrick-derived data. No Google credentials or IDs."""
-import argparse, datetime as dt, gzip, hashlib, json, os, pathlib, shutil
+import argparse, base64, re, datetime as dt, gzip, hashlib, json, os, pathlib, shutil
+import sync_source
 import urllib.error, urllib.parse, urllib.request, zipfile
 
 ROOT=pathlib.Path(__file__).resolve().parent
@@ -53,24 +54,143 @@ def upload(release,path,repo):
     url=release['upload_url'].split('{')[0]+'?name='+urllib.parse.quote(path.name)
     return api(url,'POST',path.read_bytes(),True,'application/octet-stream')
 
+def release_asset(release, name, size, digest, repo):
+    entries = [a for a in release['assets'] if a['name'] == name]
+    expected = f'https://github.com/{repo}/releases/download/{TAG}/{name}'
+    if (len(entries) != 1 or entries[0].get('state') != 'uploaded'
+            or entries[0]['browser_download_url'] != expected or entries[0]['size'] != size
+            or entries[0].get('digest') != 'sha256:'+digest):
+        raise ValueError('Release read-back failed for '+name)
+    return entries[0]
+
+
+def read_pointer(repo):
+    path = f'/repos/{repo}/contents/johnbrick-public/latest.json'
+    try:
+        blob = api(path+'?ref=main')
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, None
+        raise
+    if blob.get('encoding') != 'base64' or blob.get('type') != 'file' or not blob.get('sha'):
+        raise ValueError('Unexpected pointer response')
+    obj = json.loads(base64.b64decode(blob['content']))
+    if not isinstance(obj, dict):
+        raise ValueError('Invalid latest.json')
+    return obj, blob['sha']
+
+
+def check_date(new, old):
+    day = dt.date.fromisoformat(new)
+    if day > dt.datetime.now(dt.timezone.utc).date():
+        raise ValueError('Invalid future price date')
+    if old and day < dt.date.fromisoformat(old['price_last_date']):
+        raise ValueError('Refusing to roll the published price date backward')
+
+
+def confirm_manifest(release, repo, pointer, fp):
+    """Validate all three GitHub artifacts before repairing an interrupted commit."""
+    if pointer.get('schema_version') != 2 or pointer.get('fingerprint') != fp:
+        raise ValueError('Unexpected snapshot pointer')
+    short = fp[:24]
+    name = f'manifest-{short}.json'
+    asset = release_asset(release, name, pointer['manifest_size'], pointer['manifest_sha256'], repo)
+    if asset['browser_download_url'] != pointer['manifest_url'] or not 0 < asset['size'] < 8*1024*1024:
+        raise ValueError('Unexpected manifest URL or length')
+    with urllib.request.urlopen(asset['browser_download_url'],timeout=45) as f:
+        data = f.read(asset['size']+1)
+    if len(data) != asset['size'] or hashlib.sha256(data).hexdigest() != pointer['manifest_sha256']:
+        raise ValueError('Manifest verification failed')
+    manifest = json.loads(data)
+    stats = manifest['stats']
+    if (manifest['fingerprint'] != fp or manifest['publisher_repository'] != repo
+            or manifest['upstream_api'] != UPSTREAM or manifest['schema_version'] != 2
+            or stats['last_date'] != pointer['price_last_date'] or stats['price_rows'] != pointer['price_rows']
+            or stats['duplicate_keys'] or stats['null_keys'] or not stats['price_rows']):
+        raise ValueError('Manifest metadata differs from pointer')
+    check_date(stats['last_date'],None)
+    require_verified(stats)
+    assets = manifest['source_receipt']['assets']
+    rows = sorted((a['name'],a['size'],a['sha256']) for a in assets)
+    if hashlib.sha256(json.dumps(rows,separators=(',',':')).encode()).hexdigest() != fp:
+        raise ValueError('Manifest source digest mismatch')
+    supporting, = [it for it in manifest['storage'] if it['name']=='supporting_data.zip']
+    for item, filename in ((supporting, f'supporting-{short}.zip'), (manifest['tables'], f'tables-{short}.json.gz')):
+        actual = release_asset(release, filename, item['size'], item['sha256'], repo)
+        if actual['browser_download_url'] != item['download_url']:
+            raise ValueError('Unexpected derived file URL')
+
+
+def commit_pointer(repo, pointer, observed):
+    previous, sha_before = observed
+    if previous == pointer:
+        return False
+    check_date(pointer['price_last_date'],previous)
+    if read_pointer(repo) != observed:
+        raise ValueError('Concurrent pointer change; recheck next run')
+    body = {'message':'Update public Johnbrick snapshot '+pointer['price_last_date'],
+            'content':base64.b64encode((json.dumps(pointer,indent=2)+'\n').encode()).decode(),
+            'branch':'main'}
+    if sha_before is not None:
+        body['sha'] = sha_before
+    api(f'/repos/{repo}/contents/johnbrick-public/latest.json','PUT',body)
+    if read_pointer(repo)[0] != pointer:
+        raise ValueError('Latest pointer read-back failed')
+    return True
+
+
+def verify_current(upstream_fp):
+    latest = api(UPSTREAM)
+    sync_source.validate_release(latest)
+    if fingerprint(latest) != upstream_fp:
+        raise ValueError('Source changed while publishing; retry next run')
+
+
+def require_verified(stats):
+    match = re.fullmatch(r'PASS (\d+) / FAIL (\d+) / UNVERIFIED (\d+)', stats['verification_summary'])
+    if not match or int(match[1]) < 1 or int(match[2]) != 0:
+        raise ValueError('Upstream validation failed or is missing')
+    if stats['duplicate_keys'] or stats['null_keys'] or stats['price_rows'] <= 0 or stats['current_members'] <= 0:
+        raise ValueError('Invalid price or membership coverage')
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--repo',default=os.environ.get('GITHUB_REPOSITORY','sunandme777-lgtm/-'));parser.add_argument('--local',action='store_true');args=parser.parse_args()
-    upstream=api(UPSTREAM);fp=fingerprint(upstream)
-    release=None
+    upstream = api(UPSTREAM)
+    sync_source.validate_release(upstream)
+    fp = fingerprint(upstream)
+    release = None
+    previous = {}
+    observed = (None, None)
     if not args.local:
         try:
-            release=api(f'/repos/{args.repo}/releases/tags/{TAG}')
-            try:previous=json.loads(release.get('body') or '{}')
-            except ValueError:previous={}
-            if previous.get('fingerprint')==fp:
-                print(json.dumps({'changed':False,'fingerprint':fp}));return
-        except urllib.error.HTTPError as e:
-            if e.code!=404:raise
+            release = api(f'/repos/{args.repo}/releases/tags/{TAG}')
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+        observed = read_pointer(args.repo)
+        if release is not None:
+            previous = json.loads(release.get('body') or '{}')
+            if previous.get('fingerprint') == fp:
+                confirm_manifest(release,args.repo,previous,fp)
+                if previous == observed[0]:
+                    print(json.dumps({'changed':False,'fingerprint':fp}))
+                    return
+                verify_current(fp)
+                commit_pointer(args.repo,previous,observed)
+                print(json.dumps({'changed':True,'repaired_pointer':True,'fingerprint':fp}))
+                return
     ensure_duckdb()
-    import sync_source,prepare_data
-    sync_source.main();prepare_data.main()
+    import prepare_data
+    sync_source.main(upstream)
+    prepare_data.main()
     state=json.loads((ROOT/'prepared'/'snapshot.json').read_text())
-    if state['fingerprint']!=fp or fingerprint(api(UPSTREAM))!=fp:raise ValueError('Source changed during build; retry the next run')
+    if state['fingerprint']!=fp:
+        raise ValueError('Downloaded source differs from the selected release')
+    require_verified(state['stats'])
+    check_date(state['stats']['last_date'],previous)
+    check_date(state['stats']['last_date'],observed[0])
+    verify_current(fp)
     source={a['name']:a for a in state['source_receipt']['assets']}
     storage=[]
     for f in state['storage']:
@@ -113,14 +233,24 @@ def main():
     tables_asset=upload(release,tables,args.repo);manifest['tables']['download_url']=tables_asset['browser_download_url']
     save_manifest();manifest_asset=upload(release,manifest_path,args.repo)
     pointer={'schema_version':2,'fingerprint':fp,'manifest_url':manifest_asset['browser_download_url'],'manifest_sha256':sha(manifest_path),'manifest_size':manifest_path.stat().st_size,'price_last_date':manifest['stats']['last_date'],'price_rows':manifest['stats']['price_rows']}
-    api(f'/repos/{args.repo}/releases/{release["id"]}','PATCH',{'body':json.dumps(pointer,separators=(',',':'))})
-    content_path=f'/repos/{args.repo}/contents/johnbrick-public/latest.json'
-    import base64
-    body={'message':'Update public Johnbrick snapshot '+manifest['stats']['last_date'],'content':base64.b64encode((json.dumps(pointer,indent=2)+'\n').encode()).decode(),'branch':'main'}
-    try:body['sha']=api(content_path)['sha']
-    except urllib.error.HTTPError as e:
-        if e.code!=404:raise
-    api(content_path,'PUT',body)
+    location = f'/repos/{args.repo}/releases/{release["id"]}'
+    remote = api(location)
+    if json.loads(remote.get('body') or '{}') != previous:
+        raise ValueError('Release pointer changed during upload')
+    confirm_manifest(remote,args.repo,pointer,fp)
+    if read_pointer(args.repo) != observed:
+        raise ValueError('Latest pointer changed during upload')
+    verify_current(fp)
+    api(location,'PATCH',{'body':json.dumps(pointer,separators=(',',':'))})
+    if json.loads(api(location)['body']) != pointer:
+        raise ValueError('Release pointer read-back failed')
+    commit_pointer(args.repo,pointer,observed)
     print(json.dumps({'changed':True,'fingerprint':fp,'price_rows':manifest['stats']['price_rows'],'price_last_date':manifest['stats']['last_date'],'manifest_url':manifest_asset['browser_download_url']}))
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    try:
+        main()
+    except sync_source.IncompleteRelease as exc:
+        print(json.dumps({'status':'UPSTREAM_INCOMPLETE','changed':False,'reason':str(exc)}))
+        print('::error::'+str(exc)+'. Preserving the previous snapshot.')
+        raise SystemExit(2)

@@ -1,9 +1,43 @@
 #!/usr/bin/env python3
 """Download a release snapshot, verify every published SHA256, and emit a receipt."""
-import concurrent.futures, datetime, hashlib, json, os, pathlib, time, urllib.request
+import concurrent.futures, datetime, hashlib, json, os, pathlib, re, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent
 API = 'https://api.github.com/repos/Johnbrick123/sp500-data/releases/tags/data'
+
+# Required inputs are exactly the core files and the inputs read by prepare_data.
+REQUIRED = frozenset({
+    'prices.parquet', 'raw.tar.zst', 'membership_intervals.parquet', 'members.parquet',
+    'renames.csv', 'wiki_changes.csv', 'no_trade_days.csv', 'exit_gaps.csv',
+    'verification_report.txt', 'nightly_guard.txt', 'nightly_alert.txt',
+})
+ORIGIN = 'https://github.com/Johnbrick123/sp500-data/releases/download/data/'
+
+
+class IncompleteRelease(ValueError):
+    pass
+
+
+def validate_release(release):
+    """Reject a partial upload before installing tools or downloading any asset."""
+    if release.get('tag_name') != 'data' or release.get('draft') is not False:
+        raise ValueError('Unexpected source release')
+    names = set()
+    for asset in release['assets']:
+        name = asset['name']
+        if not re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]*', name) or name in names:
+            raise ValueError('Invalid or duplicate filename')
+        names.add(name)
+        if asset['browser_download_url'] != ORIGIN + name:
+            raise ValueError('Unexpected source download location')
+        if asset.get('state') != 'uploaded' or not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest') or ''):
+            raise IncompleteRelease('Source upload unfinished: '+name)
+        if type(asset.get('size')) is not int or asset['size'] < 0 or (name in REQUIRED and asset['size'] == 0):
+            raise IncompleteRelease('Invalid source length: '+name)
+    missing = sorted(REQUIRED - names)
+    if missing:
+        raise IncompleteRelease('Required upstream files absent: '+', '.join(missing))
+
 
 def fetch_json(url):
     req = urllib.request.Request(url, headers={'User-Agent': 'JohnbrickDriveSync/1.0'})
@@ -17,8 +51,9 @@ def download_asset(a):
     path = ROOT / 'assets' / name
     expected = a.get('digest') or ''
     if path.exists() and path.stat().st_size == a['size']:
-        digest = 'sha256:' + hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
-        if not expected or digest == expected:
+        with path.open('rb') as f:
+            digest = 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest()
+        if digest == expected:
             return {**{k:a.get(k) for k in ('id','name','size','updated_at','browser_download_url')},'sha256':digest[7:],'status':'UNCHANGED'}
     part = path.with_name(path.name + '.part')
     for attempt in range(3):
@@ -32,16 +67,18 @@ def download_asset(a):
                     f.write(b);h.update(b);size+=len(b)
             digest='sha256:'+h.hexdigest()
             if size != a['size']: raise ValueError(f'Size mismatch: {name}')
-            if expected and digest != expected: raise ValueError(f'Digest mismatch: {name}')
+            if digest != expected: raise ValueError(f'Digest mismatch: {name}')
             os.replace(part,path)
             return {**{k:a.get(k) for k in ('id','name','size','updated_at','browser_download_url')},'sha256':h.hexdigest(),'status':'DOWNLOADED'}
         except Exception:
             if attempt == 2: raise
             time.sleep(2*(attempt+1))
 
-def main():
+def main(release=None):
     started=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    release=fetch_json(API)
+    if release is None:
+        release=fetch_json(API)
+    validate_release(release)
     (ROOT/'assets').mkdir(parents=True,exist_ok=True)
     (ROOT/'release.json').write_text(json.dumps(release,ensure_ascii=False),encoding='utf-8')
     rows=[]
